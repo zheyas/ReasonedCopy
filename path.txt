@@ -1,0 +1,755 @@
+# Magma.py
+# -*- coding: utf-8 -*-
+import os
+import zipfile
+import struct
+
+
+class MagmaCipher:
+    def __init__(self, key):
+        if len(key) != 32:  # Магма требует 256-битный ключ (32 байта)
+            raise ValueError(f"Ключ для Магма должен быть 32 байта (256 бит). Получено: {len(key)} байт")
+
+        # Преобразуем ключ в bytes если это строка
+        if isinstance(key, str):
+            self.key = key.encode('utf-8')
+        else:
+            self.key = key
+
+        self.block_size = 8  # 64-битные блоки для Магма
+
+    def _pi(self):
+        """S-блоки для Магма (ГОСТ 28147-89)"""
+        return [
+            [1, 7, 14, 13, 0, 5, 8, 3, 4, 15, 10, 6, 9, 12, 11, 2],
+            [8, 14, 2, 5, 6, 9, 1, 12, 15, 4, 11, 0, 13, 10, 3, 7],
+            [5, 13, 15, 6, 9, 2, 12, 10, 11, 7, 8, 1, 4, 3, 14, 0],
+            [7, 15, 5, 10, 8, 1, 6, 13, 0, 9, 3, 14, 11, 4, 2, 12],
+            [12, 8, 2, 1, 13, 4, 15, 6, 7, 0, 10, 5, 3, 14, 9, 11],
+            [11, 3, 5, 8, 2, 15, 10, 13, 14, 1, 7, 4, 12, 9, 6, 0],
+            [6, 8, 2, 3, 9, 10, 5, 12, 1, 14, 4, 7, 11, 13, 0, 15],
+            [12, 4, 6, 2, 10, 5, 11, 9, 14, 8, 13, 7, 0, 3, 15, 1]
+        ]
+
+    def _t(self, data):
+        """Преобразование T (применение S-блоков)"""
+        result = 0
+        s_blocks = self._pi()
+
+        for i in range(8):
+            # Извлекаем 4 бита (начинаем с младших)
+            nibble = (data >> (4 * i)) & 0xF
+            # Применяем S-блок
+            transformed = s_blocks[7 - i][nibble]  # Важно: используем обратный порядок S-блоков
+            # Записываем результат
+            result |= (transformed << (4 * i))
+
+        return result
+
+    def _g(self, data, subkey):
+        """Функция G (основная функция преобразования)"""
+        temp = (data + subkey) & 0xFFFFFFFF
+        temp = self._t(temp)
+        # Циклический сдвиг на 11 бит влево
+        temp = ((temp << 11) | (temp >> 21)) & 0xFFFFFFFF
+        return temp
+
+    def _generate_subkeys(self):
+        """Генерация подключей"""
+        # Разбиваем 256-битный ключ на 8 32-битных подключей
+        subkeys = []
+        for i in range(8):
+            # Дополняем ключ если нужно
+            key_part = self.key[i * 4:(i + 1) * 4]
+            if len(key_part) < 4:
+                key_part = key_part.ljust(4, b'\x00')
+            subkey = struct.unpack('<I', key_part)[0]
+            subkeys.append(subkey)
+
+        # Для раундов 1-24 используем подключи K1-K8 три раза
+        # Для раундов 25-32 используем подключи в обратном порядке K8-K1
+        round_keys = []
+        for round_num in range(32):
+            if round_num < 24:
+                subkey_idx = round_num % 8
+            else:
+                subkey_idx = 7 - (round_num % 8)
+            round_keys.append(subkeys[subkey_idx])
+
+        return round_keys
+
+    def _encrypt_block(self, block):
+        """Шифрование одного блока"""
+        if len(block) != self.block_size:
+            raise ValueError(f"Размер блока должен быть {self.block_size} байт")
+
+        # Разбиваем блок на две 32-битные части
+        left, right = struct.unpack('<II', block)
+        subkeys = self._generate_subkeys()
+
+        # 32 раунда преобразования
+        for i in range(32):
+            round_key = subkeys[i]
+            f_result = self._g(right, round_key)
+            new_left = right
+            new_right = left ^ f_result
+            left, right = new_left, new_right
+
+        # Объединяем части (меняем местами после последнего раунда)
+        return struct.pack('<II', left, right)
+
+    def _decrypt_block(self, block):
+        """Дешифрование одного блока"""
+        if len(block) != self.block_size:
+            raise ValueError(f"Размер блока должен быть {self.block_size} байт")
+
+        # Разбиваем блок на две 32-битные части
+        left, right = struct.unpack('<II', block)
+        subkeys = self._generate_subkeys()
+
+        # 32 раунда преобразования в обратном порядке
+        for i in range(31, -1, -1):
+            round_key = subkeys[i]
+            f_result = self._g(left, round_key)
+            new_right = left
+            new_left = right ^ f_result
+            left, right = new_left, new_right
+
+        # Объединяем части
+        return struct.pack('<II', left, right)
+
+    def _pad(self, data):
+        """Дополнение данных по PKCS7"""
+        padding_length = self.block_size - (len(data) % self.block_size)
+        if padding_length == 0:
+            padding_length = self.block_size
+        padding = bytes([padding_length] * padding_length)
+        return data + padding
+
+    def _unpad(self, data):
+        """Удаление дополнения PKCS7"""
+        if len(data) == 0:
+            return data
+
+        padding_length = data[-1]
+        if padding_length > self.block_size:
+            return data
+
+        # Проверяем, что все байты padding одинаковы
+        if data[-padding_length:] != bytes([padding_length] * padding_length):
+            return data
+
+        return data[:-padding_length]
+
+
+class MagmaCBC:
+    def __init__(self, key):
+        self.magma = MagmaCipher(key)
+        self.block_size = self.magma.block_size
+
+    def encrypt(self, data, iv):
+        """Шифрование в режиме CBC"""
+        if len(iv) != self.block_size:
+            raise ValueError(f"IV должен быть {self.block_size} байт, получено {len(iv)}")
+
+        data = self.magma._pad(data)
+        encrypted_blocks = b''
+        previous_block = iv
+
+        for i in range(0, len(data), self.block_size):
+            block = data[i:i + self.block_size]
+            # XOR с предыдущим зашифрованным блоком (или IV для первого блока)
+            block = bytes(a ^ b for a, b in zip(block, previous_block))
+            encrypted_block = self.magma._encrypt_block(block)
+            encrypted_blocks += encrypted_block
+            previous_block = encrypted_block
+
+        return encrypted_blocks
+
+    def decrypt(self, data, iv):
+        """Дешифрование в режиме CBC"""
+        if len(iv) != self.block_size:
+            raise ValueError(f"IV должен быть {self.block_size} байт, получено {len(iv)}")
+
+        if len(data) % self.block_size != 0:
+            raise ValueError(f"Данные должны быть кратны {self.block_size} байт")
+
+        decrypted_blocks = b''
+        previous_block = iv
+
+        for i in range(0, len(data), self.block_size):
+            block = data[i:i + self.block_size]
+            decrypted_block = self.magma._decrypt_block(block)
+            # XOR с предыдущим зашифрованным блоком
+            decrypted_block = bytes(a ^ b for a, b in zip(decrypted_block, previous_block))
+            decrypted_blocks += decrypted_block
+            previous_block = block
+
+        return self.magma._unpad(decrypted_blocks)
+
+
+def encrypt_file(file_path, key):
+    """Шифрование файла с использованием Магма"""
+    #print(f"Шифрование файла: {file_path}")
+
+    # Проверяем ключ
+    if len(key) != 32:
+        raise ValueError(f"Ключ должен быть 32 символа. Получено: {len(key)}")
+
+    # Генерируем случайный IV
+    iv = os.urandom(8)
+
+    cipher = MagmaCBC(key)
+
+    with open(file_path, 'rb') as f:
+        data = f.read()
+
+    encrypted_data = cipher.encrypt(data, iv)
+
+    encrypted_file_name = file_path + '.enc'
+    with open(encrypted_file_name, 'wb') as f:
+        f.write(iv + encrypted_data)
+
+    #print(f"Файл зашифрован: {encrypted_file_name}")
+    return encrypted_file_name
+
+
+def decrypt_file(encrypted_file_path, key):
+    """Дешифрование файла с использованием Магма"""
+    #print(f"Дешифрование файла: {encrypted_file_path}")
+
+    # Проверяем ключ
+    if len(key) != 32:
+        raise ValueError(f"Ключ должен быть 32 символа. Получено: {len(key)}")
+
+    with open(encrypted_file_path, 'rb') as f:
+        iv = f.read(8)
+        encrypted_data = f.read()
+
+    cipher = MagmaCBC(key)
+    decrypted_data = cipher.decrypt(encrypted_data, iv)
+
+    # Создаем имя для расшифрованного файла
+    base_name = os.path.basename(encrypted_file_path)
+    if base_name.endswith('.enc'):
+        base_name = base_name[:-4]  # Убираем .enc
+
+    decrypted_file_name = os.path.join(
+        os.path.dirname(encrypted_file_path),
+        "decrypted_" + base_name
+    )
+
+    with open(decrypted_file_name, 'wb') as f:
+        f.write(decrypted_data)
+
+    #print(f"Файл расшифрован: {decrypted_file_name}")
+    return decrypted_file_name
+
+
+def create_encrypted_zip(directory_path, key):
+    """Создание зашифрованного архива"""
+    #print(f"Создание зашифрованного архива для: {directory_path}")
+
+    archive_name = os.path.join(directory_path, 'encrypted_files.zip')
+
+    with zipfile.ZipFile(archive_name, 'w') as archive:
+        for root, dirs, files in os.walk(directory_path):
+            for file in files:
+                file_path = os.path.join(root, file)
+
+                # Исключение main.py и самого архива из добавляемых файлов
+                if file == 'main.py' or file_path == archive_name:
+                    continue
+
+                #print(f"Шифрование файла: {file}")
+                enc_file_path = encrypt_file(file_path, key)
+                archive.write(enc_file_path, os.path.relpath(enc_file_path, directory_path))
+                os.remove(enc_file_path)
+                #print(f"Файл добавлен в архив: {file}")
+
+    #print(f"Архив создан: {archive_name}")
+    return archive_name
+
+
+def extract_encrypted_zip(archive_path, key):
+    """Извлечение и дешифрование архива"""
+    #print(f"Извлечение и дешифрование архива: {archive_path}")
+
+    directory = os.path.dirname(archive_path)
+
+    with zipfile.ZipFile(archive_path, 'r') as archive:
+        archive.extractall(directory)
+        #print(f"Архив извлечен в: {directory}")
+
+    decrypted_count = 0
+    for file in os.listdir(directory):
+        if file.endswith('.enc'):
+            try:
+                #print(f"Дешифрование файла: {file}")
+                decrypt_file(os.path.join(directory, file), key)
+                os.remove(os.path.join(directory, file))
+                decrypted_count += 1
+                #print(f"Файл расшифрован: {file}")
+            except Exception as e:
+                print(f"Ошибка при дешифровании {file}: {e}")
+
+    #print(f"Успешно расшифровано файлов: {decrypted_count}")
+    return directory
+
+    # Magma_GUI.py
+# -*- coding: utf-8 -*-
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from ttkthemes import ThemedTk
+import os
+from Magma import create_encrypted_zip, extract_encrypted_zip
+
+
+def load_path():
+    if os.path.exists("path.txt"):
+        with open("../Downloads/ReasonedCopy/path.txt", "r") as f:
+            return f.read().strip()
+    return "Путь не найден"
+
+
+def select_directory():
+    directory_path = filedialog.askdirectory()
+    if directory_path:
+        with open("path.txt", "w") as f:
+            f.write(directory_path)
+        update_current_path_label(directory_path)
+
+
+def update_current_path_label(path):
+    path_label.config(text=f"Текущая папка:\n{path}")
+
+
+def encrypt_and_archive(path, key):
+    try:
+        archive_name = create_encrypted_zip(path, key)
+        messagebox.showinfo("Успех", f"Файлы успешно зашифрованы и заархивированы в {archive_name}.")
+    except Exception as e:
+        messagebox.showerror("Ошибка", f"Не удалось зашифровать и архивировать файлы: {str(e)}")
+
+
+def decrypt_files_with_key(archive_path, key):
+    try:
+        extract_encrypted_zip(archive_path, key)
+        messagebox.showinfo("Успех", "Файлы успешно расшифрованы.")
+    except Exception as e:
+        messagebox.showerror("Ошибка", f"Не удалось расшифровать файлы: {str(e)}")
+
+
+def on_encrypt_button_click():
+    key = key_entry.get()
+    if not key:
+        messagebox.showwarning("Предупреждение", "Пожалуйста, введите ключ.")
+        return
+
+    if len(key) not in [16, 24, 32]:
+        messagebox.showwarning("Предупреждение", "Ключ должен быть 16, 24 или 32 символов.")
+        return
+
+    path = load_path()
+    if not path or path == "Путь не найден":
+        messagebox.showwarning("Предупреждение", "Сначала выберите папку для шифрования.")
+        return
+
+    encrypt_and_archive(path, key)
+
+
+def on_decrypt_button_click():
+    key = key_entry.get()
+    if not key:
+        messagebox.showwarning("Предупреждение", "Пожалуйста, введите ключ.")
+        return
+
+    if len(key) not in [16, 24, 32]:
+        messagebox.showwarning("Предупреждение", "Ключ должен быть 16, 24 или 32 символов.")
+        return
+
+    archive_path = filedialog.askopenfilename(title="Выберите зашифрованный архив",
+                                              filetypes=[("ZIP файлы", "*.zip")])
+    if not archive_path:
+        messagebox.showwarning("Предупреждение", "Пожалуйста, выберите архив.")
+        return
+
+    decrypt_files_with_key(archive_path, key)
+
+
+def start_gui():
+    global key_entry, path_label
+
+    root = ThemedTk(theme="breeze")
+    root.title("Файловый менеджер")
+
+    frame = ttk.Frame(root, padding=20)
+    frame.grid(row=0, column=0, sticky=tk.NSEW)
+
+    style = ttk.Style()
+    style.configure('TLabel', font=('Helvetica', 12))
+    style.configure('Red.TButton', font=('Helvetica', 10), foreground='black', background='red')
+
+    ttk.Label(frame, text="Менеджер папок", font=('Helvetica', 16, 'bold')).grid(row=0, column=0, pady=10,
+                                                                                 sticky=tk.NSEW)
+
+    path_label = ttk.Label(frame, text=f"Текущая папка:\n{load_path()}", wraplength=400, justify="center")
+    path_label.grid(row=1, column=0, pady=5, sticky=tk.NSEW)
+
+    select_button = ttk.Button(frame, text="Выбрать папку", command=select_directory, style='Red.TButton')
+    select_button.grid(row=2, column=0, pady=5, ipadx=20, ipady=5, sticky=tk.NSEW)
+
+    ttk.Label(frame, text="Введите ключ шифрования:", font=('Helvetica', 12)).grid(row=3, column=0, pady=(10, 0),
+                                                                                   sticky=tk.NSEW)
+
+    key_entry = ttk.Entry(frame, font=('Helvetica', 12))
+    key_entry.grid(row=4, column=0, pady=5, sticky=tk.NSEW)
+
+    encrypt_button = ttk.Button(frame, text="Зашифровать и заархивировать", command=on_encrypt_button_click,
+                                 style='Red.TButton')
+    encrypt_button.grid(row=5, column=0, pady=5, ipadx=20, ipady=5, sticky=tk.NSEW)
+
+    decrypt_button = ttk.Button(frame, text="Выбрать и расшифровать архив", command=on_decrypt_button_click,
+                                 style='Red.TButton')
+    decrypt_button.grid(row=6, column=0, pady=5, ipadx=20, ipady=5, sticky=tk.NSEW)
+
+    frame.grid_columnconfigure(0, weight=1)
+    frame.grid_rowconfigure(0, weight=1)
+
+    root.mainloop()
+from tkinter import font as tkfont
+import tkinter as tk
+import Magma_GUI
+import YD_GUI
+
+def start_magma():
+    Magma_GUI.start_gui()
+
+def start_yd():
+    YD_GUI.start_gui()
+
+def open_readme():
+    # Создаем отдельное окно
+    readme_win = tk.Toplevel()
+    readme_win.title("README.md")
+    readme_win.geometry("600x500")
+    readme_win.configure(bg="#fdfcfb")
+
+    # Добавляем прокручиваемое текстовое поле
+    text_widget = tk.Text(readme_win, wrap="word", font=("Courier", 11), bg="#fcfcfc")
+    text_widget.pack(fill="both", expand=True, padx=10, pady=10, side="left")
+
+    scrollbar = tk.Scrollbar(readme_win, command=text_widget.yview)
+    scrollbar.pack(side="right", fill="y")
+    text_widget.config(yscrollcommand=scrollbar.set)
+
+    try:
+        with open("README.md", "r", encoding="utf-8") as f:
+            content = f.read()
+        text_widget.insert("1.0", content)
+    except Exception as e:
+        text_widget.insert("1.0", f"Ошибка открытия README.md:\n{e}")
+    text_widget.config(state="disabled")  # Только для чтения
+
+def create_main_window():
+    root = tk.Tk()
+    root.title("Выбор приложения")
+    root.geometry("300x260")
+    root.configure(bg="#fdfcfb")
+
+    default_font = tkfont.Font(family="Helvetica", size=12, weight="bold")
+
+    title_label = tk.Label(root, text="Выберите действие", bg="#fdfcfb", font=("Helvetica", 16, "bold"))
+    title_label.pack(pady=20)
+
+    magma_button = tk.Button(
+        root, text="Магма",
+        command=start_magma,
+        font=default_font,
+        bg="#fdfcfb", fg="#000000",  # Светлый фон, черный текст
+        padx=10, pady=5,
+        activebackground="#ececec", activeforeground="#000000"
+    )
+    magma_button.pack(pady=10)
+
+    yd_button = tk.Button(
+        root, text="Яндекс Диск",
+        command=start_yd,
+        font=default_font,
+        bg="#fdfcfb", fg="#000000",  # Светлый фон, черный текст
+        padx=10, pady=5,
+        activebackground="#ececec", activeforeground="#000000"
+    )
+    yd_button.pack(pady=10)
+
+    readme_button = tk.Button(
+        root, text="О программе",
+        command=open_readme,
+        font=default_font,
+        bg="#fdfcfb", fg="#000000",  # Светлый фон, черный текст
+        padx=10, pady=5,
+        activebackground="#ececec", activeforeground="#000000"
+    )
+    readme_button.pack(pady=10)
+
+    root.mainloop()
+
+if __name__ == "__main__":
+    create_main_window()
+
+    # YD.py
+# -*- coding: utf-8 -*-
+import yadisk
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+YANDEX_DISK_TOKEN = os.environ.get("YANDEX_DISK_TOKEN")
+if YANDEX_DISK_TOKEN is None:
+    raise RuntimeError("Токен Яндекс.Диска не найден в .env файле или переменной среды")
+
+def get_directory_path():
+    """Считывает путь из файла path.txt вне зависимости от его кодировки."""
+    try:
+        with open('path.txt', 'rb') as file:
+            content = file.read()
+            path = content.decode('utf-8', errors='ignore').strip()
+            return path
+    except FileNotFoundError:
+        raise FileNotFoundError("Файл path.txt не найден.")
+
+def upload_to_yandex_disk(file_path, overwrite=False):
+    """Загружает файл на Яндекс.Диск в папку RC."""
+    y = yadisk.YaDisk(token=YANDEX_DISK_TOKEN)
+
+    # Путь к папке RC на Яндекс.Диске
+    disk_path = f"disk:/RC/{os.path.basename(file_path)}"
+
+    # Проверяем, существует ли папка RC на Яндекс.Диске, если нет - создаем
+    if not y.exists("disk:/RC"):
+        y.mkdir("disk:/RC")
+
+    # Проверяем, существует ли файл на Яндекс.Диске
+    if y.exists(disk_path):
+        if not overwrite:
+            raise FileExistsError(f"Файл {disk_path} уже существует на Яндекс.Диске")
+        else:
+            # Удаляем существующий файл перед загрузкой нового
+            y.remove(disk_path, permanently=True)
+
+    # Загружаем файл в папку RC
+    y.upload(file_path, disk_path)
+
+def download_latest_from_directory(save_path):
+    """Скачивает последний файл из директории на Яндекс.Диске."""
+    y = yadisk.YaDisk(token=YANDEX_DISK_TOKEN)
+
+    # Папка RC на Яндекс.Диске
+    disk_path = "disk:/RC"
+
+    files = list(y.listdir(disk_path))
+    if not files:
+        raise FileNotFoundError(f"Папка {disk_path} на Яндекс.Диске пуста.")
+
+    latest_file = max(files, key=lambda f: f['modified'])
+
+    # Скачиваем файл
+    y.download(latest_file['path'], save_path)
+
+def upload_and_delete_zip():
+    """Загружает файл на Яндекс.Диск и удаляет его после успешной загрузки."""
+    # Путь к локальной директории, получаем из файла path.txt
+    local_directory = get_directory_path()
+    file_path = os.path.join(local_directory, "encrypted_files.zip")
+
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError(f"Файл encrypted_files.zip не существует в указанной директории: {local_directory}")
+
+    upload_to_yandex_disk(file_path)
+
+    if os.path.exists(file_path):
+        os.remove(file_path)
+
+def check_file_exists_on_disk():
+    """Проверяет, существует ли файл encrypted_files.zip на Яндекс.Диске"""
+    try:
+        y = yadisk.YaDisk(token=YANDEX_DISK_TOKEN)
+        disk_path = "disk:/RC/encrypted_files.zip"
+        return y.exists(disk_path)
+    except Exception:
+        return False
+
+def delete_file_from_disk():
+    """Удаляет файл encrypted_files.zip с Яндекс.Диска"""
+    try:
+        y = yadisk.YaDisk(token=YANDEX_DISK_TOKEN)
+        disk_path = "disk:/RC/encrypted_files.zip"
+        if y.exists(disk_path):
+            y.remove(disk_path, permanently=True)
+            return True
+        return False
+    except Exception as e:
+        raise Exception(f"Ошибка при удалении файла: {str(e)}")
+
+        # YD_GUI.py
+# -*- coding: utf-8 -*-
+import os
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from YD import upload_to_yandex_disk, download_latest_from_directory, get_directory_path, check_file_exists_on_disk, \
+    delete_file_from_disk
+
+
+def select_archive_directory():
+    directory_path = filedialog.askdirectory(title="Выберите папку с архивом")
+    if directory_path:
+        with open("ypath.txt", "w", encoding="utf-8") as f:
+            f.write(directory_path)
+        messagebox.showinfo("Папка выбрана", f"Выбрана папка:\n{directory_path}")
+        return directory_path
+    return None
+
+
+def get_archive_directory():
+    try:
+        with open("ypath.txt", "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return None
+
+
+def ask_overwrite_confirmation():
+    """Спрашивает пользователя о перезаписи файла"""
+    result = messagebox.askyesno(
+        "Файл уже существует",
+        "Файл 'encrypted_files.zip' уже существует на Яндекс.Диске.\n\n"
+        "Хотите заменить его?\n\n"
+        "✅ ДА - существующий файл будет удален и заменен новым\n"
+        "❌ НЕТ - операция отменена"
+    )
+    return result
+
+
+def handle_upload():
+    try:
+        # Получаем путь к выбранной пользователем директории для поиска архива
+        directory_path = get_archive_directory()
+        if not directory_path:
+            messagebox.showerror("Ошибка", "Сначала выберите папку с архивом (encrypted_files.zip)!")
+            return
+
+        file_path = os.path.join(directory_path, "encrypted_files.zip")
+
+        if not os.path.isfile(file_path):
+            messagebox.showerror("Ошибка", f"Файл encrypted_files.zip не найден в выбранной папке: {directory_path}")
+            return
+
+        # Проверяем, существует ли файл на Яндекс.Диске
+        file_exists = check_file_exists_on_disk()
+
+        if file_exists:
+            # Спрашиваем подтверждение на перезапись
+            if not ask_overwrite_confirmation():
+                messagebox.showinfo("Отменено", "Операция загрузки отменена.")
+                return
+
+            # Удаляем существующий файл
+            try:
+                delete_file_from_disk()
+                messagebox.showinfo("Успех", "Старый файл удален с Яндекс.Диска.")
+            except Exception as e:
+                messagebox.showerror("Ошибка", f"Не удалось удалить старый файл: {e}")
+                return
+
+        # Загружаем новый файл
+        upload_to_yandex_disk(file_path, overwrite=True)
+        messagebox.showinfo("Успех", "Файл успешно загружен на Яндекс.Диск.")
+
+        # Удаляем локальный файл после успешной загрузки
+        if os.path.exists(file_path):
+            os.remove(file_path)
+            messagebox.showinfo("Успех", "Локальный файл удален.")
+
+    except FileExistsError as e:
+        messagebox.showerror("Ошибка", str(e))
+    except Exception as e:
+        messagebox.showerror("Ошибка", f"Произошла ошибка при загрузке: {e}")
+
+
+def handle_download():
+    """Скачивает последний файл с Яндекс.Диска."""
+    try:
+        save_path = filedialog.asksaveasfilename(
+            title="Выберите место для сохранения файла",
+            defaultextension=".zip",
+            filetypes=[("ZIP файлы", "*.zip")]
+        )
+        if not save_path:
+            return
+
+        # Проверяем, существует ли файл для скачивания
+        if not check_file_exists_on_disk():
+            messagebox.showerror("Ошибка", "Файл encrypted_files.zip не найден на Яндекс.Диске.")
+            return
+
+        download_latest_from_directory(save_path)
+        messagebox.showinfo("Успех", f"Файл успешно скачан с Яндекс.Диска.\nСохранен как: {save_path}")
+
+    except FileNotFoundError as e:
+        messagebox.showerror("Ошибка", str(e))
+    except Exception as e:
+        messagebox.showerror("Ошибка", f"Произошла ошибка при скачивании: {e}")
+
+
+def start_gui():
+    """Запускает графический интерфейс."""
+    root = tk.Tk()
+    root.title("Менеджер Яндекс.Диска")
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+
+    main_frame = ttk.Frame(root, padding="20")
+    main_frame.grid(row=0, column=0, sticky=tk.NSEW)
+
+    title_label = ttk.Label(main_frame, text="Менеджер Яндекс.Диска", font=("Helvetica", 14, "bold"))
+    title_label.grid(row=0, column=0, pady=10, sticky=tk.NSEW)
+
+    # Добавляем информацию о текущем состоянии
+    status_label = ttk.Label(main_frame, text="", font=("Helvetica", 10))
+    status_label.grid(row=1, column=0, pady=5, sticky=tk.NSEW)
+
+    def update_status():
+        """Обновляет статус наличия файла на диске"""
+        if check_file_exists_on_disk():
+            status_label.config(text="📁 Файл encrypted_files.zip есть на Яндекс.Диске", foreground="green")
+        else:
+            status_label.config(text="📭 Файла encrypted_files.zip нет на Яндекс.Диске", foreground="red")
+
+    update_status()
+
+    choose_dir_button = ttk.Button(main_frame, text="Выбрать папку с архивом",
+                                   command=lambda: [select_archive_directory(), update_status()])
+    choose_dir_button.grid(row=2, column=0, pady=7, ipady=5, sticky=tk.NSEW)
+
+    upload_button = ttk.Button(main_frame, text="Отправить на Яндекс Диск",
+                               command=lambda: [handle_upload(), update_status()])
+    upload_button.grid(row=3, column=0, pady=7, ipady=5, sticky=tk.NSEW)
+
+    download_button = ttk.Button(main_frame, text="Скачать последний файл", command=handle_download)
+    download_button.grid(row=4, column=0, pady=7, ipady=5, sticky=tk.NSEW)
+
+    # Кнопка для обновления статуса
+    refresh_button = ttk.Button(main_frame, text="Обновить статус", command=update_status)
+    refresh_button.grid(row=5, column=0, pady=7, ipady=5, sticky=tk.NSEW)
+
+    main_frame.grid_columnconfigure(0, weight=1)
+
+    root.geometry("300x300")
+    root.resizable(False, False)
+
+    root.mainloop()
+
+#README.md
